@@ -20,6 +20,7 @@ from tkinter import ttk, messagebox, filedialog
 from core.models import ExamPackage, ExamConfig, Question, QTYPE_LABELS, QTYPES, SINGLE, MULTIPLE, JUDGE, FILL, SUBJECTIVE
 from core import ui_theme as TH
 from core import bank as BANK
+from core import version as VER
 import mimetypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,7 +31,7 @@ BANK_DEFAULT = os.path.join(HERE, "bank.json")
 class AuthorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("监考系统 · 母体（出题人）")
+        root.title(VER.full_title("母体（出题人）"))
         TH.setup(root)
         if os.path.exists(ICON):
             try:
@@ -114,7 +115,9 @@ class AuthorApp:
 
     def add_question(self):
         dlg = QuestionDialog(self.root, None)
-        if dlg.result:
+        # 必须等待弹窗关闭，否则 dlg.result 在用户填写前就被读取（始终是 None）
+        self.root.wait_window(dlg)
+        if getattr(dlg, "result", None):
             self.pkg.questions.append(dlg.result)
             self.refresh_tree()
             messagebox.showinfo("提示", "题目已添加，记得点『保存题库』")
@@ -127,7 +130,8 @@ class AuthorApp:
         if not q:
             return
         dlg = QuestionDialog(self.root, q)
-        if dlg.result:
+        self.root.wait_window(dlg)
+        if getattr(dlg, "result", None):
             idx = next((i for i, x in enumerate(self.pkg.questions) if x.id == q.id), -1)
             if idx >= 0:
                 self.pkg.questions[idx] = dlg.result
@@ -249,7 +253,7 @@ class AuthorApp:
     # ---- 生成子体 ----
     def _build_generate_tab(self):
         f = self.tab_gen
-        ttk.Label(f, text="生成考生客户端（子体）：把当前题库+答案+配置打包成独立 exe，考生在本机运行，含强防作弊与只读报告。", wraplength=900).pack(anchor="w", padx=12, pady=8)
+        ttk.Label(f, text="一键生成考生客户端（子体）：把当前题库打包成独立 exe。无需选文件夹，直接生成到：桌面\\监考系统子体\\<考试名称>\\", wraplength=900, foreground="#1E40AF").pack(anchor="w", padx=12, pady=8)
 
         # 安全加固说明
         sec = ttk.LabelFrame(f, text="🔒 安全加固（v2）", style="Card.TLabelframe", padding=10)
@@ -270,7 +274,7 @@ class AuthorApp:
 
         self.gen_status = tk.StringVar(value="就绪")
         ttk.Label(f, textvariable=self.gen_status, foreground="green").pack(anchor="w", padx=12)
-        ttk.Button(f, text="生成子体 exe …", style="Primary.TButton", command=self.generate_child).pack(anchor="w", padx=12, pady=8)
+        ttk.Button(f, text="一键生成子体 exe（无需选文件夹）", style="Primary.TButton", command=self.generate_child).pack(anchor="w", padx=12, pady=8)
         ttk.Button(f, text="仅导出子体数据包(.json)", style="Ghost.TButton", command=self.export_package).pack(anchor="w", padx=12, pady=4)
 
         # 统计
@@ -297,16 +301,25 @@ class AuthorApp:
         self.update_stat()
         if not self.pkg.questions:
             messagebox.showwarning("提示", "题库为空，请先出题"); return
-        outdir = filedialog.askdirectory(title="选择子体输出目录")
-        if not outdir:
-            return
+        # 先把配置页的考试名称同步过来（用它当子体文件夹名）
+        if hasattr(self, "c_title"):
+            self.pkg.config.title = self.c_title.get().strip() or self.pkg.config.title
+        # 固定输出位置：桌面\监考系统子体\<考试名>\，不再弹窗选文件夹
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        outdir = os.path.join(desktop, "监考系统子体")
+        os.makedirs(outdir, exist_ok=True)
         self.gen_status.set("正在生成，请稍候…")
         self.root.update()
         try:
             from core.builder import build_child
-            exe = build_child(self.pkg, outdir, ICON)
+            exe = build_child(self.pkg, outdir, ICON,
+                              project_name=self.pkg.config.title)
             self.gen_status.set("已生成：" + exe)
-            messagebox.showinfo("完成", "子体已生成：\n" + exe)
+            messagebox.showinfo(
+                "完成",
+                "子体已生成：\n" + exe +
+                "\n\n出题人专用文件（令牌/验签公钥/答案对照表）在同目录，请自己保管，\n"
+                "只把 dist 里的 exe 发给考生。")
         except Exception as e:
             import traceback
             self.gen_status.set("生成失败：" + str(e))
@@ -523,7 +536,31 @@ class QuestionDialog(tk.Toplevel):
         self.destroy()
 
 
+def _selftest_generate():
+    """隐藏自检：验证打包后『生成子体』链路。用法：监考系统.exe --selftest"""
+    import tempfile
+    out = os.path.join(tempfile.gettempdir(), "proctor_selftest_result.txt")
+    try:
+        from core.models import ExamPackage, Question
+        from core.builder import build_child
+        pkg = ExamPackage()
+        pkg.config.title = "自检"
+        pkg.questions = [Question(type=SINGLE, stem="自检题", options=["A.1", "B.2"], answer="B")]
+        d = os.path.join(tempfile.gettempdir(), "proctor_selftest_out")
+        exe = build_child(pkg, d, ICON, project_name="自检")
+        ok = os.path.exists(exe)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(("OK " if ok else "FAIL ") + str(exe))
+    except Exception:
+        import traceback
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("FAIL " + traceback.format_exc())
+
+
 def main():
+    if "--selftest" in sys.argv:
+        _selftest_generate()
+        return
     root = tk.Tk()
     AuthorApp(root)
     root.mainloop()
