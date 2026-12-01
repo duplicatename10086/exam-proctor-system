@@ -8,6 +8,7 @@ from typing import Optional
 
 from .models import ExamState
 from . import security as SEC
+from . import version as VER
 
 
 class StateStore:
@@ -108,7 +109,9 @@ def build_report(state: ExamState, pkg_secret: str, vm_info: dict,
             r["candidate_answer_media"] = _embed_media(cmap.get(qid, []))
     general_media = _embed_media(candidate_media or [])
     return {
-        "report_version": 2,
+        "report_version": 3,
+        "app_version": VER.APP_VERSION,
+        "app_version_tag": VER.VERSION_TAG,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
         "candidate": state.candidate,
         "exam_title": state.candidate.get("_exam_title", "监考系统考试"),
