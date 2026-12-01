@@ -19,11 +19,118 @@ from typing import Optional
 
 from .models import ExamPackage, SINGLE, MULTIPLE, JUDGE, FILL, SUBJECTIVE
 from . import security as SEC
+from . import doccrypto
 import copy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PY = sys.executable
+
+
+def find_python() -> str:
+    """找到真正的 Python 解释器。
+    开发时 sys.executable 就是 python；但母体打包成 exe 后 sys.executable 是
+    监考系统.exe 本身，必须另外找 Python 来跑 PyInstaller。
+    """
+    # 1) 若当前就是 python，直接用
+    base = os.path.basename(sys.executable).lower()
+    if base.startswith("python"):
+        return sys.executable
+    # 2) 本机约定：DSH 内置 Python（优先）
+    fixed = r"C:\Users\zyx\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+    if os.path.exists(fixed):
+        return fixed
+    # 3) PATH 里找
+    import shutil
+    for name in ("python3", "python"):
+        p = shutil.which(name)
+        if p:
+            # 排除 Microsoft Store 占位符（路径含 WindowsApps 通常不可用）
+            if "WindowsApps" not in p:
+                return p
+    return sys.executable
+
+
+PY = find_python()
+
+
+def _decoder_script(priv_b64: str) -> str:
+    """生成独立可用的『文档破译器.py』源码：把乱码文档还原成明文报告并验签。
+    私钥已内嵌，考生拿不到；出题人拿到此文件即可破译。"""
+    return '''# -*- coding: utf-8 -*-
+"""
+监考系统 · 文档破译器
+用法：
+  1) 双击运行，按提示输入乱码文档路径（可直接把 .jmb 文件拖到窗口里）
+  2) 或命令行：python 文档破译器.py "考试失败_张三_20260101_120000.jmb"
+破译后会在同目录生成 明文报告_<原名>.json，并自动校验 Ed25519 签名。
+只有本破译器（内置私钥）能把乱码文档还原，记事本打开只能看到乱码。
+"""
+import sys, os, json, base64, struct, hashlib
+
+MAGIC = b"JMB1"
+
+def _b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+def decode(raw, priv_pem):
+    if not raw.startswith(MAGIC):
+        raise ValueError("不是有效的监考乱码文档")
+    klen = struct.unpack(">H", raw[4:6])[0]
+    enc_key = raw[6:6+klen]
+    nonce = raw[6+klen:6+klen+12]
+    ct = raw[6+klen+12:]
+    from cryptography.hazmat.primitives import serialization, hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = serialization.load_pem_private_key(priv_pem, password=None)
+    oaep = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    aes = key.decrypt(enc_key, oaep)
+    body = AESGCM(aes).decrypt(nonce, ct, None)
+    return json.loads(body.decode("utf-8"))
+
+def verify(wrapper, pub_pem=None):
+    if wrapper.get("algo") == "Ed25519":
+        if not pub_pem:
+            return None
+        from cryptography.hazmat.primitives import serialization, hashes
+        pub = serialization.load_pem_public_key(pub_pem.encode("ascii"))
+        body = json.dumps(wrapper["payload"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            pub.verify(_b64d(wrapper["signature"]), body)
+            return True
+        except Exception:
+            return False
+    return None
+
+def main():
+    priv = _b64d(PRIV_B64).decode("ascii")
+    p = sys.argv[1] if len(sys.argv) > 1 else input("请输入乱码文档路径: ").strip().strip('"')
+    with open(p, "rb") as f:
+        raw = f.read()
+    wrapper = decode(raw, priv.encode("ascii"))
+    payload = wrapper.get("payload", wrapper)
+    out = os.path.join(os.path.dirname(os.path.abspath(p)),
+                       "明文报告_" + os.path.basename(p).replace(".jmb", "") + ".json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    print("破译成功！明文报告已保存到：", out)
+    cand = payload.get("candidate", {})
+    print("考生：", cand.get("name", "?"), " 总成绩：", payload.get("total_score"),
+          " 是否失败：", payload.get("failed", False))
+    pub_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "出题人验签公钥_请妥善保管.pem")
+    if os.path.exists(pub_path):
+        ok = verify(wrapper, open(pub_path, encoding="utf-8").read())
+        print("签名校验：", "有效 ✓" if ok else ("无效 ✗" if ok is False else "无法校验（HMAC 模式）"))
+
+PRIV_B64 = __PRIV_B64__
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print("破译失败：", e)
+        sys.exit(1)
+'''.replace("__PRIV_B64__", repr(priv_b64))
 
 
 def _write_child_app(dest: str):
@@ -36,10 +143,117 @@ def _write_child_app(dest: str):
     shutil.copytree(os.path.join(ROOT, "core"), core_dst)
 
 
-def build_child(pkg: ExamPackage, outdir: str, icon_path: str) -> str:
-    """生成并打包子体；返回最终 exe 路径。"""
-    name = "监考系统"
-    proj = os.path.join(outdir, name)
+def _find_template() -> str:
+    """找到内置的空白子体模板 exe。优先用 BUNDLE(_MEI)/工程内 assets。"""
+    cands = [
+        os.path.join(HERE, "assets", "child_template.exe"),
+        os.path.join(ROOT, "assets", "child_template.exe"),
+        os.path.join(getattr(sys, "_MEIPASS", HERE), "assets", "child_template.exe"),
+    ]
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def _build_from_template(pkg: ExamPackage, template: str, outdir: str,
+                         project_name: str, icon_path: str,
+                         answer_key: bytes) -> tuple[str, dict]:
+    """用预编译模板 + 尾部数据生成子体。返回 (exe路径, 出题人文件字典)。"""
+    import base64
+    from .bank import safe_name
+    from . import tail_data
+    import copy
+
+    from . import version as VER
+    name = "监考系统_" + VER.VERSION_TAG   # 子体文件名也带版本号
+    folder = os.path.join(outdir, safe_name(project_name))
+    os.makedirs(folder, exist_ok=True)
+    exe = os.path.join(folder, name + ".exe")
+    shutil.copyfile(template, exe)
+
+    # 生成密钥对
+    if not pkg.private_key or not pkg.public_key:
+        priv, pub = SEC.gen_keypair()
+        pkg.private_key, pkg.public_key = priv, pub
+    if not pkg.answer_key:
+        pkg.answer_key = SEC.b64e(os.urandom(24))
+    akey = pkg.answer_key.encode("ascii")
+
+    pkg_child = copy.deepcopy(pkg)
+    exam = pkg_child.to_dict()
+    media = {}
+
+    # 附件 base64 内嵌
+    for q in pkg_child.questions:
+        for field in ("images", "videos", "answer_images", "answer_videos"):
+            paths = getattr(q, field) or []
+            new = []
+            for src in paths:
+                if src and os.path.exists(src):
+                    key = os.path.basename(src)
+                    media[key] = base64.b64encode(open(src, "rb").read()).decode("ascii")
+                    new.append("media/" + key)
+            setattr(q, field, new)
+        if q.type in (SINGLE, MULTIPLE, JUDGE):
+            q.answer_digest = SEC.digest_answer(q.answer, akey)
+            q.answer = ""
+        elif q.type in (FILL, SUBJECTIVE):
+            q.keyword_digest = SEC.build_keyword_digests(str(q.answer), akey)
+            q.answer = ""
+        q.answer_hashed = True
+
+    pkg_child.config.ai_key = ""
+    pkg_child.config.ai_url = ""
+    # 生成明文令牌和解除密钥，写入出题人文件；子体里只放哈希
+    net_token = SEC.make_token()
+    unlock_key = SEC.make_token()
+    pkg_child.config.network_token_hash = SEC.token_hash(net_token)
+    pkg_child.config.unlock_key_hash = SEC.token_hash(unlock_key)
+    pkg_child.config.fail_on_network = True
+    # 文档乱码加密：子体内嵌公钥（只能加密）；私钥只进破译器
+    from . import doccrypto
+    doc_priv, doc_pub = doccrypto.gen_keypair()
+    pkg_child.config.doc_pub = doc_pub
+    pkg_child.private_key = SEC.b64e(pkg.private_key.encode("ascii"))
+    exam = pkg_child.to_dict()
+
+    tail_data.append_tail(exe, {"exam": exam, "media": media})
+
+    # 出题人文件（明文令牌/密钥只在这里，务必自己保管，别发给考生）
+    author_files = {
+        "00_监考密钥_给考生恢复网络用.txt":
+            "恢复网络令牌（考生输入此码解除监控并恢复网络）：\n" + net_token +
+            "\n\n解除考试监视密钥（等同上面令牌）：\n" + unlock_key + "\n",
+        "出题人验签公钥_请妥善保管.pem": pkg.public_key,
+        "出题人答案对照表_请勿分发.json": json.dumps(
+            [{"id": q.id, "type": q.type, "stem": q.stem, "answer": q.answer, "points": q.points}
+             for q in pkg.questions], ensure_ascii=False, indent=2),
+        # 文档破译器：私钥只嵌在这里，只有它能把乱码报告还原成明文
+        "文档破译器.py": _decoder_script(doc_priv),
+        "文档破译器私钥_请妥善保管.txt": doc_priv,
+    }
+    for fn, content in author_files.items():
+        with open(os.path.join(folder, fn), "w", encoding="utf-8") as f:
+            f.write(content)
+    return exe, author_files
+
+
+def build_child(pkg: ExamPackage, outdir: str, icon_path: str,
+                project_name: str = "监考系统") -> str:
+    """生成并打包子体；返回最终 exe 路径。
+
+    outdir: 父目录；会在其中建一个以 project_name 命名的工程目录。
+    优先用内置模板（零外部依赖）；无模板时回退到 PyInstaller 现场打包。
+    """
+    template = _find_template()
+    if template:
+        exe, _ = _build_from_template(pkg, template, outdir, project_name, icon_path, b"")
+        return exe
+
+    from .bank import safe_name
+    name = "监考系统"          # exe 名称固定
+    proj = os.path.join(outdir, safe_name(project_name))
     os.makedirs(proj, exist_ok=True)
 
     # 0. 加固：确保有密钥对与答案摘要密钥（母体持有私钥，子体绝不含私钥）
@@ -84,9 +298,17 @@ def build_child(pkg: ExamPackage, outdir: str, icon_path: str) -> str:
 
     # 恢复网络令牌：母体随机生成，明文只写在出题人文件里，子体里只放摘要
     net_token = SEC.make_token()
+    unlock_key = SEC.make_token()
     pkg_child.config.network_token_hash = SEC.token_hash(net_token)
+    pkg_child.config.unlock_key_hash = SEC.token_hash(unlock_key)
+    pkg_child.config.fail_on_network = True
+    # 文档乱码加密：公钥进子体，私钥进破译器
+    from . import doccrypto
+    doc_priv, doc_pub = doccrypto.gen_keypair()
+    pkg_child.config.doc_pub = doc_pub
     with open(os.path.join(proj, "监考令牌_请妥善保管.txt"), "w", encoding="utf-8") as f:
-        f.write("恢复网络令牌（仅凭此令牌考生才能申请恢复网络）:\n" + net_token + "\n")
+        f.write("恢复网络令牌（考生输入此码解除监控并恢复网络）：\n" + net_token +
+                "\n\n解除考试监视密钥：\n" + unlock_key + "\n")
 
     # 子体需要给报告签名，因此必须持有一个签名私钥；做 base64 混淆后嵌入
     # （不是明文 PEM，strings 扫不到）。验签公钥单独给出题人保管。
@@ -112,6 +334,12 @@ def build_child(pkg: ExamPackage, outdir: str, icon_path: str) -> str:
         json.dump([{"id": q.id, "type": q.type, "stem": q.stem,
                     "answer": q.answer, "points": q.points} for q in pkg.questions],
                   f, ensure_ascii=False, indent=2)
+
+    # 文档破译器（内置私钥，只有它能破译乱码报告）
+    with open(os.path.join(proj, "文档破译器.py"), "w", encoding="utf-8") as f:
+        f.write(_decoder_script(doc_priv))
+    with open(os.path.join(proj, "文档破译器私钥_请妥善保管.txt"), "w", encoding="utf-8") as f:
+        f.write(doc_priv)
 
     # 2. 复制子体源码 + core
     _write_child_app(proj)
