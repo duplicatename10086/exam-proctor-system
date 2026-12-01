@@ -96,6 +96,9 @@ class ExamConfig:
     ai_key: str = ""
     ai_model: str = ""
     network_token_hash: str = ""   # 恢复网络令牌的 SHA256（母体生成时预置）
+    unlock_key_hash: str = ""      # 解除考试监视密钥的 SHA256
+    fail_on_network: bool = True   # 未用密钥却强行恢复网络 → 判考试失败
+    doc_pub: str = ""              # 文档加密公钥（子体只有公钥，报告全部写成乱码）
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -166,7 +169,7 @@ class ExamState:
 @dataclass
 class ExamPackage:
     """子体包：题目 + 答案 + 配置 + 密钥。"""
-    version: int = 2
+    version: int = 3
     config: ExamConfig = field(default_factory=ExamConfig)
     questions: List[Question] = field(default_factory=list)
     secret: str = field(default_factory=new_id)   # 旧 HMAC 密钥（兼容）
@@ -188,7 +191,7 @@ class ExamPackage:
     @staticmethod
     def from_dict(d: dict) -> "ExamPackage":
         return ExamPackage(
-            version=int(d.get("version", 2)),
+            version=int(d.get("version", 3)),
             config=ExamConfig.from_dict(d.get("config", {})),
             questions=[Question.from_dict(x) for x in d.get("questions", [])],
             secret=d.get("secret") or new_id(),
