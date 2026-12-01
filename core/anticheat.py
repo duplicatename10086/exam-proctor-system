@@ -53,7 +53,12 @@ def powershell(script: str, hidden: bool = True) -> tuple[int, str, str]:
     ]
     if hidden:
         cmd += ["-WindowStyle", "Hidden"]
-    cmd += ["-Command", script]
+    # 关键修复：中文 Windows 下 PowerShell 默认用 GBK 输出到管道，Python 侧
+    # 用 utf-8 解码会把网卡名等中文变成乱码甚至让 reader 线程崩溃。
+    # 强制 PowerShell 以 UTF-8 写出，下面 utf-8 解码就能正确拿到网卡名。
+    utf8_prefix = ("$ProgressPreference='SilentlyContinue';"
+                   "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;")
+    cmd += ["-Command", utf8_prefix + script]
     _log("powershell", "执行脚本: " + script[:120].replace("\n", " "))
     if not IS_WIN:
         return 0, "", ""
@@ -61,7 +66,7 @@ def powershell(script: str, hidden: bool = True) -> tuple[int, str, str]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
-                           creationflags=creation, timeout=30)
+                           creationflags=creation, timeout=12)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except Exception as e:
         _log("powershell_err", str(e))
@@ -132,21 +137,48 @@ if (-not $ok) {
 }
 if ($ok) { 'UP' } else { 'DOWN' }
 """
+# 只检测「原本被我禁用的网卡现在是否被强行启用」——用于识别控制面板强开 WiFi
+_PS_FORCED_UP = r"""
+$ErrorActionPreference='SilentlyContinue'
+$names = @(__DISABLED__)
+$n = 0
+foreach ($nm in $names) {
+  if (-not $nm) { continue }
+  $a = Get-NetAdapter -Name $nm -ErrorAction SilentlyContinue
+  if ($a -and $a.Status -eq 'Up') { $n++ }
+}
+$n
+"""
+
+
+_PS_DISABLED_NAMES = r"""
+$ErrorActionPreference='SilentlyContinue'
+$a = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Name -notlike '*Loopback*' }
+$a | Select-Object -ExpandProperty Name
+"""
 
 
 class NetworkLock:
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
         self.locked = False
+        self._disabled_names: list[str] = []
         if enabled:
             atexit.register(self.restore)
 
     def disable(self) -> bool:
         if not self.enabled or not IS_WIN:
             return False
+        # 先记录将被禁用的网卡名（用于之后识别「控制面板强行启用」）
+        try:
+            rc, out, err = powershell(_PS_DISABLED_NAMES)
+            self._disabled_names = [x.strip() for x in out.splitlines() if x.strip()]
+        except Exception:
+            self._disabled_names = []
         rc, out, err = powershell(_PS_DISABLE)
         self.locked = (out.strip() not in ("", "0"))
-        _log("network_disable", "已禁用 %s 个网卡" % (out.strip() or "0"))
+        _log("network_disable", "已禁用 %s 个网卡: %s" % (
+            out.strip() or "0", ",".join(self._disabled_names)))
         return self.locked
 
     def restore(self) -> bool:
@@ -154,12 +186,25 @@ class NetworkLock:
             return False
         rc, out, err = powershell(_PS_ENABLE)
         self.locked = False
+        self._disabled_names = []
         _log("network_restore", "剩余禁用网卡 %s 个" % (out.strip() or "0"))
         return True
 
     def status(self) -> str:
         rc, out, err = powershell(_PS_NETSTATUS)
         return out.strip() or "UNKNOWN"
+
+    def forced_up_count(self) -> int:
+        """统计被本程序禁用的网卡里，有多少已经被（控制面板/WiFi）强行重新启用。"""
+        if not self._disabled_names or not IS_WIN:
+            return 0
+        script = _PS_FORCED_UP.replace("__DISABLED__",
+            ",".join("'%s'" % n.replace("'", "''") for n in self._disabled_names))
+        rc, out, err = powershell(script)
+        try:
+            return int(out.strip().splitlines()[-1])
+        except Exception:
+            return 0
 
 
 # =====================================================================
@@ -361,7 +406,8 @@ def detect_local_ai() -> dict:
         try:
             out = subprocess.run(
                 ["netstat", "-ano", "-p", "tcp"],
-                capture_output=True, text=True, timeout=6).stdout
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=6).stdout
             for line in out.splitlines():
                 if "LISTENING" not in line:
                     continue
@@ -384,7 +430,8 @@ def detect_local_ai() -> dict:
     if IS_WIN:
         try:
             out = subprocess.run(
-                ["tasklist"], capture_output=True, text=True, timeout=8).stdout
+                ["tasklist"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=8).stdout
             low = out.lower()
             for kw in AI_PROCESS_KEYWORDS:
                 if kw.lower() in low:
