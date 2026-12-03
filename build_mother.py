@@ -27,6 +27,8 @@ cmd = [
     "--add-data", "core" + ";core",
     # 内置空白子体模板：生成子体=复制模板+尾部追加数据，零外部 Python 依赖
     "--add-data", os.path.join("assets", "child_template.exe") + ";assets",
+    # 内置空白文档破译器模板：生成时复制模板+尾部注入私钥，交付二进制 exe
+    "--add-data", os.path.join("assets", "decryptor_template.exe") + ";assets",
     "--hidden-import", "core",
     "author_app.py",
 ]
