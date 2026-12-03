@@ -849,7 +849,7 @@ class ExamApp:
             try:
                 with open(os.path.join(outdir, "README_报告说明.txt"), "w", encoding="utf-8") as f:
                     f.write("监考报告为乱码文档（.jmb），防止考生篡改/偷看。\n"
-                            "出题人请用同目录生成的『文档破译器.py』破译，只有它能还原明文并验签。\n"
+                            "出题人请用同目录生成的『文档破译器.exe』破译，只有它能还原明文并验签。\n"
                             "记事本直接打开看到的是乱码，属正常现象。\n")
             except Exception:
                 pass
