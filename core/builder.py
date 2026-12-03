@@ -156,6 +156,38 @@ def _find_template() -> str:
     return ""
 
 
+def _find_decryptor_template() -> str:
+    """找到内置的空白『文档破译器』模板 exe（私钥在生成时追加到尾部）。"""
+    cands = [
+        os.path.join(HERE, "assets", "decryptor_template.exe"),
+        os.path.join(ROOT, "assets", "decryptor_template.exe"),
+        os.path.join(getattr(sys, "_MEIPASS", HERE), "assets", "decryptor_template.exe"),
+    ]
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def _write_decryptor(folder: str, priv_b64: str) -> str:
+    """交付二进制『文档破译器.exe』：复制模板 + 把私钥注入尾部。
+
+    返回实际生成的文件名。找不到模板时回退成 .py（老行为），
+    保证母体在缺资源的环境里也能出完整的一套文件。
+    """
+    from . import tail_data
+    template = _find_decryptor_template()
+    if template:
+        dest = os.path.join(folder, "文档破译器.exe")
+        shutil.copyfile(template, dest)
+        tail_data.append_decryptor_key(dest, priv_b64)
+        return os.path.basename(dest)
+    # 回退：明文源码（不推荐，仅当模板缺失）
+    with open(os.path.join(folder, "文档破译器.py"), "w", encoding="utf-8") as f:
+        f.write(_decoder_script(priv_b64))
+    return "文档破译器.py"
+
+
 def _build_from_template(pkg: ExamPackage, template: str, outdir: str,
                          project_name: str, icon_path: str,
                          answer_key: bytes) -> tuple[str, dict]:
@@ -229,13 +261,15 @@ def _build_from_template(pkg: ExamPackage, template: str, outdir: str,
         "出题人答案对照表_请勿分发.json": json.dumps(
             [{"id": q.id, "type": q.type, "stem": q.stem, "answer": q.answer, "points": q.points}
              for q in pkg.questions], ensure_ascii=False, indent=2),
-        # 文档破译器：私钥只嵌在这里，只有它能把乱码报告还原成明文
-        "文档破译器.py": _decoder_script(doc_priv),
+        # 文档破译器私钥备份：给出题人离线保管（exe 内嵌私钥若损坏可恢复）
         "文档破译器私钥_请妥善保管.txt": doc_priv,
     }
     for fn, content in author_files.items():
         with open(os.path.join(folder, fn), "w", encoding="utf-8") as f:
             f.write(content)
+    # 文档破译器改为二进制 exe（私钥注入尾部，源码不可见）
+    dec_name = _write_decryptor(folder, doc_priv)
+    author_files[dec_name] = "<binary exe>"
     return exe, author_files
 
 
@@ -335,9 +369,8 @@ def build_child(pkg: ExamPackage, outdir: str, icon_path: str,
                     "answer": q.answer, "points": q.points} for q in pkg.questions],
                   f, ensure_ascii=False, indent=2)
 
-    # 文档破译器（内置私钥，只有它能破译乱码报告）
-    with open(os.path.join(proj, "文档破译器.py"), "w", encoding="utf-8") as f:
-        f.write(_decoder_script(doc_priv))
+    # 文档破译器：二进制 exe（私钥注入尾部，源码不可见）
+    _write_decryptor(proj, doc_priv)
     with open(os.path.join(proj, "文档破译器私钥_请妥善保管.txt"), "w", encoding="utf-8") as f:
         f.write(doc_priv)
 
