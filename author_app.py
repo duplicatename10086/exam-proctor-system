@@ -318,8 +318,10 @@ class AuthorApp:
             messagebox.showinfo(
                 "完成",
                 "子体已生成：\n" + exe +
-                "\n\n出题人专用文件（令牌/验签公钥/答案对照表）在同目录，请自己保管，\n"
-                "只把 dist 里的 exe 发给考生。")
+                "\n\n出题人专用文件在同目录，请自己保管：\n"
+                "  • 文档破译器.exe —— 二进制破译器（内置本场私钥，看不到源码）\n"
+                "  • 监考密钥 / 验签公钥 / 答案对照表\n"
+                "只把 dist 里的子体 exe 发给考生。")
         except Exception as e:
             import traceback
             self.gen_status.set("生成失败：" + str(e))
